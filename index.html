@@ -1,0 +1,261 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Green Light Alert</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: system-ui, sans-serif; }
+  #app { min-height: 100%; display: flex; flex-direction: column; gap: 12px; padding: 14px; transition: background .15s; }
+  #app.red { background: #5a0b0b; }
+  #app.green { background: #0b5a1c; }
+  #app.alert { background: #00d640; color: #002a0c; }
+  h1 { font-size: 18px; margin: 0; }
+  #status { font-size: 44px; font-weight: 700; text-align: center; padding: 18px 0; }
+  .stage { position: relative; width: 100%; max-width: 720px; margin: 0 auto; aspect-ratio: 16/9; background: #000; border-radius: 10px; overflow: hidden; }
+  video, canvas.overlay { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .roi { position: absolute; left: 0; right: 0; top: 0; border-bottom: 2px dashed #ffd400; pointer-events: none; }
+  button { font: inherit; font-size: 20px; padding: 14px 18px; border-radius: 10px; border: 0; background: #2d6cdf; color: #fff; }
+  button.secondary { background: #333; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  label { display: flex; flex-direction: column; gap: 4px; font-size: 14px; flex: 1 1 220px; }
+  input[type=range] { width: 100%; }
+  small { opacity: .75; }
+  #warn { background: #3b2a00; border: 1px solid #a87400; padding: 10px; border-radius: 8px; font-size: 14px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Green Light Alert</h1>
+  <div id="warn">Mount the phone first, camera facing the road. Do not touch it while driving. Start it before you move off, and never rely on it instead of watching the road.</div>
+  <div id="status">Idle</div>
+  <div class="stage">
+    <video id="video" playsinline muted></video>
+    <canvas id="overlay" class="overlay"></canvas>
+    <div class="roi" id="roiLine"></div>
+  </div>
+  <div class="row">
+    <button id="start">Start</button>
+    <button id="test" class="secondary">Test alert</button>
+    <button id="flip" class="secondary">Flip camera</button>
+  </div>
+  <div class="row">
+    <label>Search area (top % of image): <b id="roiV">60</b>
+      <input id="roi" type="range" min="20" max="100" value="60"></label>
+    <label>Brightness threshold: <b id="briV">200</b>
+      <input id="bri" type="range" min="120" max="250" value="200"></label>
+    <label>Red frames to arm: <b id="redNV">5</b>
+      <input id="redN" type="range" min="2" max="20" value="5"></label>
+  </div>
+  <small id="debug"></small>
+</div>
+
+<script>
+// DETECT-START
+// Finds the most convincing lit red or green round blob in the top part of the frame.
+// data: RGBA Uint8ClampedArray, w,h: size. Returns {color:'red'|'green'|null, box:{x,y,w,h}|null}
+function detectLight(data, w, h, p) {
+  const rows = Math.max(1, Math.floor(h * p.roi));
+  const minV = p.bright, minS = 0.35;
+  const redMask = new Uint8Array(w * rows);
+  const greenMask = new Uint8Array(w * rows);
+  for (let y = 0; y < rows; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 4;
+      const r = data[i], g = data[i + 1], b = data[i + 2];
+      const max = Math.max(r, g, b), min = Math.min(r, g, b);
+      if (max < minV) continue;
+      const s = (max - min) / max;
+      if (s < minS) continue;
+      let hue;
+      const d = max - min;
+      if (max === r) hue = 60 * (((g - b) / d) % 6);
+      else if (max === g) hue = 60 * ((b - r) / d + 2);
+      else hue = 60 * ((r - g) / d + 4);
+      if (hue < 0) hue += 360;
+      const k = y * w + x;
+      if (hue <= 20 || hue >= 340) redMask[k] = 1;
+      else if (hue >= 90 && hue <= 190) greenMask[k] = 1;
+    }
+  }
+  let best = { color: null, box: null }, bestScore = 0;
+  for (const [color, mask] of [['red', redMask], ['green', greenMask]]) {
+    const seen = new Uint8Array(w * rows);
+    for (let y = 0; y < rows; y++) {
+      for (let x = 0; x < w; x++) {
+        const k0 = y * w + x;
+        if (!mask[k0] || seen[k0]) continue;
+        let area = 0, x0 = x, x1 = x, y0 = y, y1 = y;
+        const stack = [k0];
+        seen[k0] = 1;
+        while (stack.length) {
+          const k = stack.pop();
+          const cx = k % w, cy = (k - cx) / w;
+          area++;
+          if (cx < x0) x0 = cx; if (cx > x1) x1 = cx;
+          if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+          if (cx > 0 && mask[k - 1] && !seen[k - 1]) { seen[k - 1] = 1; stack.push(k - 1); }
+          if (cx < w - 1 && mask[k + 1] && !seen[k + 1]) { seen[k + 1] = 1; stack.push(k + 1); }
+          if (cy > 0 && mask[k - w] && !seen[k - w]) { seen[k - w] = 1; stack.push(k - w); }
+          if (cy < rows - 1 && mask[k + w] && !seen[k + w]) { seen[k + w] = 1; stack.push(k + w); }
+        }
+        const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+        if (area < p.minArea || area > p.maxArea) continue;
+        const aspect = bw / bh;
+        const fill = area / (bw * bh);
+        if (aspect < 0.6 || aspect > 1.6) continue;
+        if (fill < 0.55 || fill > 0.95) continue;   // a filled circle is about 0.785
+        const score = area * fill;
+        if (score > bestScore) { bestScore = score; best = { color, box: { x: x0, y: y0, w: bw, h: bh } }; }
+      }
+    }
+  }
+  return best;
+}
+// DETECT-END
+
+const $ = id => document.getElementById(id);
+const app = $('app'), statusEl = $('status'), video = $('video'), overlay = $('overlay');
+const work = document.createElement('canvas');
+const W = 320, H = 180;
+work.width = W; work.height = H;
+const wctx = work.getContext('2d', { willReadFrequently: true });
+const octx = overlay.getContext('2d');
+
+let stream = null, running = false, facing = 'environment';
+let redRun = 0, greenRun = 0, armedAt = 0, alertUntil = 0, wakeLock = null, audioCtx = null;
+const ARM_TIMEOUT_MS = 180000;
+const GREEN_FRAMES = 2;
+
+function params() {
+  return { roi: +$('roi').value / 100, bright: +$('bri').value, minArea: 4, maxArea: 900 };
+}
+for (const id of ['roi', 'bri', 'redN']) {
+  $(id).addEventListener('input', () => {
+    $(id + 'V').textContent = $(id).value;
+    if (id === 'roi') $('roiLine').style.height = $('roi').value + '%';
+  });
+}
+$('roiLine').style.height = '60%';
+
+function setState(cls, text) {
+  app.className = cls;
+  statusEl.textContent = text;
+}
+
+function beep() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const now = audioCtx.currentTime;
+    for (let i = 0; i < 3; i++) {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'square'; o.frequency.value = 1100;
+      g.gain.setValueAtTime(0.0001, now + i * 0.28);
+      g.gain.exponentialRampToValueAtTime(0.8, now + i * 0.28 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.28 + 0.2);
+      o.connect(g); g.connect(audioCtx.destination);
+      o.start(now + i * 0.28); o.stop(now + i * 0.28 + 0.22);
+    }
+  } catch (e) {}
+  try { navigator.vibrate && navigator.vibrate([200, 100, 200, 100, 200]); } catch (e) {}
+}
+
+function fireAlert() {
+  alertUntil = performance.now() + 2500;
+  setState('alert', 'GO');
+  beep();
+}
+
+async function startCamera() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: { ideal: facing }, width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false
+  });
+  video.srcObject = stream;
+  await video.play();
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+
+async function start() {
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    audioCtx.resume && audioCtx.resume();
+    await startCamera();
+  } catch (e) {
+    setState('', 'Camera blocked');
+    $('debug').textContent = 'Allow camera access and open this page over https. ' + e.message;
+    return;
+  }
+  running = true;
+  $('start').textContent = 'Stop';
+  setState('', 'Watching');
+  requestAnimationFrame(loop);
+}
+function stop() {
+  running = false;
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  try { wakeLock && wakeLock.release(); } catch (e) {}
+  $('start').textContent = 'Start';
+  setState('', 'Idle');
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+}
+$('start').onclick = () => (running ? stop() : start());
+$('test').onclick = () => { audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)(); audioCtx.resume && audioCtx.resume(); fireAlert(); };
+$('flip').onclick = async () => { facing = facing === 'environment' ? 'user' : 'environment'; if (running) await startCamera(); };
+
+let last = 0;
+function loop(ts) {
+  if (!running) return;
+  requestAnimationFrame(loop);
+  if (ts - last < 100) return;   // about 10 checks per second
+  last = ts;
+  if (video.readyState < 2) return;
+
+  // match what the user sees (object-fit: cover) by drawing the full frame scaled to W x H
+  wctx.drawImage(video, 0, 0, W, H);
+  const img = wctx.getImageData(0, 0, W, H);
+  const p = params();
+  const res = detectLight(img.data, W, H, p);
+
+  redRun = res.color === 'red' ? redRun + 1 : 0;
+  greenRun = res.color === 'green' ? greenRun + 1 : 0;
+  const now = performance.now();
+
+  if (redRun >= +$('redN').value) armedAt = now;
+  if (armedAt && now - armedAt > ARM_TIMEOUT_MS) armedAt = 0;
+
+  if (now < alertUntil) {
+    // keep showing GO
+  } else if (armedAt && greenRun >= GREEN_FRAMES) {
+    armedAt = 0; redRun = 0;
+    fireAlert();
+  } else if (res.color === 'red' && armedAt) {
+    setState('red', 'RED');
+  } else if (res.color === 'green') {
+    setState('green', 'Green seen (not armed)');
+  } else {
+    setState('', armedAt ? 'Armed, waiting' : 'Watching');
+  }
+
+  // debug overlay
+  overlay.width = overlay.clientWidth; overlay.height = overlay.clientHeight;
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  if (res.box) {
+    // object-fit: cover mapping from W x H space to the overlay
+    const vw = video.videoWidth || W, vh = video.videoHeight || H;
+    const scale = Math.max(overlay.width / vw, overlay.height / vh);
+    const sx = (vw * scale) / W, sy = (vh * scale) / H;
+    const offX = (overlay.width - vw * scale) / 2, offY = (overlay.height - vh * scale) / 2;
+    octx.strokeStyle = res.color === 'red' ? '#ff4444' : '#44ff66';
+    octx.lineWidth = 3;
+    octx.strokeRect(offX + res.box.x * sx - 4, offY + res.box.y * sy - 4, res.box.w * sx + 8, res.box.h * sy + 8);
+  }
+  $('debug').textContent = `seen: ${res.color || 'none'}  redRun ${redRun}  greenRun ${greenRun}  armed ${armedAt ? 'yes' : 'no'}`;
+}
+</script>
+</body>
+</html>
